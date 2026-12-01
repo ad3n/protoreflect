@@ -1,6 +1,7 @@
 package remotereg
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -62,9 +63,36 @@ func legacyDefaultBytesString(b []byte) string {
 	return string(s)
 }
 
+func TestDefaultValueStringBytesBoundaries(t *testing.T) {
+	allBytes := make([]byte, 256)
+	for i := range allBytes {
+		allBytes[i] = byte(i)
+	}
+
+	input := bytes.Repeat(allBytes, 257)
+	for _, n := range []int{0, 1, 63, 64, 65, 1023, 1024, 1025, 65535, 65536, 65537} {
+		data := input[:n]
+		got := defaultValueString(protoreflect.BytesKind, protoreflect.ValueOfBytes(data), nil)
+		want := legacyDefaultBytesString(data)
+		if got != want {
+			t.Fatalf("encoding differs for %d bytes", n)
+		}
+
+		if n > 0 {
+			data[0]++
+			if got != want {
+				t.Fatalf("encoding aliases input for %d bytes", n)
+			}
+
+			data[0]--
+		}
+	}
+}
+
 func BenchmarkDefaultValueStringBytes(b *testing.B) {
 	inputs := map[string][]byte{
 		"printable": []byte("a representative protobuf bytes default"),
+		"large":     bytes.Repeat([]byte{0, 255, 92, 97}, 1024),
 		"binary":    {0x00, 0xff, '\n', '\\', 0x01, 0x7f, 'a', 'b', 'c'},
 	}
 	for name, input := range inputs {

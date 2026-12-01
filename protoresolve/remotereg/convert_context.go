@@ -31,7 +31,10 @@ import (
 // The largest schemas measured when choosing this default (Google Ads' API and
 // Perfetto's trace format, both of which have a type that refers to nearly
 // everything else) have about 1100-1200 types reachable from a single type.
-const defaultMaxReachableTypes = 1500
+const (
+	defaultMaxReachableTypes = 1500
+	maxPooledReachableTypes  = 128
+)
 
 // convertContext provides the state for a resolution operation, accumulating details about
 // type descriptions and the files that contain them.
@@ -44,22 +47,38 @@ type convertContext struct {
 	files map[string]*fileEntry
 	// map of type URLs to the file name that defines them
 	typeLocations map[string]string
-	// map of type URLs to descriptors found in the fallback resolver, for
-	// types that the fetcher didn't have
 	fallbackTypes map[string]protoreflect.Descriptor
 
 	mu sync.Mutex
 }
 
-func newConvertContext(reg *Registry, fetcher TypeFetcher) *convertContext {
+var convertContextPool = sync.Pool{New: func() any {
 	return &convertContext{
-		reg:           reg,
-		res:           (*remoteSubResolver)(reg),
-		fetcher:       fetcher,
 		typeLocations: map[string]string{},
-		fallbackTypes: map[string]protoreflect.Descriptor{},
 		files:         map[string]*fileEntry{},
 	}
+}}
+
+func acquireConvertContext(reg *Registry, fetcher TypeFetcher) *convertContext {
+	cc := convertContextPool.Get().(*convertContext)
+	cc.reg = reg
+	cc.res = (*remoteSubResolver)(reg)
+	cc.fetcher = fetcher
+	return cc
+}
+
+func (cc *convertContext) release() {
+	if len(cc.typeLocations) > maxPooledReachableTypes {
+		return
+	}
+
+	clear(cc.files)
+	clear(cc.typeLocations)
+	clear(cc.fallbackTypes)
+	cc.reg = nil
+	cc.res = nil
+	cc.fetcher = nil
+	convertContextPool.Put(cc)
 }
 
 // addType adds the type at the given URL to the context, using the given fetcher to download the type's
@@ -309,6 +328,10 @@ func (cc *convertContext) findWithFallback(url string, enum bool) (err error) {
 				return
 			}
 			cc.typeLocations[url] = d.ParentFile().Path()
+			if cc.fallbackTypes == nil {
+				cc.fallbackTypes = map[string]protoreflect.Descriptor{}
+			}
+
 			cc.fallbackTypes[url] = d
 		}
 	}()

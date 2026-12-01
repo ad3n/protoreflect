@@ -83,6 +83,27 @@ func FormatFloat(flt float64, bitSize int) string {
 	return strconv.FormatFloat(flt, 'g', -1, bitSize)
 }
 
+func EscapeBytes(data []byte) string {
+	var length int
+	switch {
+	case len(data) >= 64:
+		length = escapedBytesLenLarge(data)
+	default:
+		length = escapedBytesLenShort(data)
+	}
+
+	if length == len(data) {
+		return string(data)
+	}
+
+	var scratch [128]byte
+	if len(data) <= len(scratch) && length <= len(scratch) {
+		return string(appendDefaultBytes(scratch[:0], data))
+	}
+
+	return buildDefaultBytes(data, length)
+}
+
 func encodeDefaultBytes(data []byte) string {
 	length := escapedBytesLenShort(data)
 	if length == len(data) {

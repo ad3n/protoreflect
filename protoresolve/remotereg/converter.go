@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -15,6 +14,7 @@ import (
 	"google.golang.org/protobuf/types/known/sourcecontextpb"
 	"google.golang.org/protobuf/types/known/typepb"
 
+	"github.com/ad3n/protoreflect/v2/internal/fielddefault"
 	"github.com/ad3n/protoreflect/v2/protoresolve"
 )
 
@@ -123,10 +123,13 @@ func (dc *DescriptorConverter) ToServiceDescriptor(ctx context.Context, api *api
 // may be fetched, which could warrant interruption by providing a cancellable context.
 func (dc *DescriptorConverter) ToMessageDescriptor(ctx context.Context, msg *typepb.Type) (protoreflect.MessageDescriptor, error) {
 	reg := (*Registry)(dc)
-	cc := newConvertContext(reg, dc.TypeFetcher)
+	cc := acquireConvertContext(reg, dc.TypeFetcher)
 	typeName := protoreflect.FullName(msg.Name)
 	typeURL := reg.urlForType(typeName, typeName.Parent())
-	if err := cc.recordTypeAndDependencies(ctx, typeURL, msg); err != nil {
+	err := cc.recordTypeAndDependencies(ctx, typeURL, msg)
+	defer cc.release()
+
+	if err != nil {
 		return nil, err
 	}
 	desc, err := reg.resolveURLFromConvertContext(cc, typeURL)
@@ -149,10 +152,13 @@ func (dc *DescriptorConverter) ToEnumDescriptor(ctx context.Context, enum *typep
 	_ = ctx
 
 	reg := (*Registry)(dc)
-	cc := newConvertContext(reg, dc.TypeFetcher)
+	cc := acquireConvertContext(reg, dc.TypeFetcher)
 	typeName := protoreflect.FullName(enum.Name)
 	typeURL := reg.urlForType(typeName, typeName.Parent())
-	if err := cc.recordEnum(typeURL, enum); err != nil {
+	err := cc.recordEnum(typeURL, enum)
+	defer cc.release()
+
+	if err != nil {
 		return nil, err
 	}
 	desc, err := reg.resolveURLFromConvertContext(cc, typeURL)
@@ -358,46 +364,7 @@ func defaultValueString(k protoreflect.Kind, v protoreflect.Value, evd protorefl
 		// String values are serialized as is without any escaping.
 		return v.String()
 	case protoreflect.BytesKind:
-		b := v.Bytes()
-		escapedLen := len(b)
-		for _, c := range b {
-			switch c {
-			case '\n', '\r', '\t', '"', '\'', '\\':
-				escapedLen++
-			default:
-				if c < 0x20 || c > 0x7e {
-					escapedLen += 3
-				}
-			}
-		}
-		if escapedLen == len(b) {
-			return string(b)
-		}
-		var s strings.Builder
-		s.Grow(escapedLen)
-		for _, c := range b {
-			switch c {
-			case '\n':
-				s.WriteString(`\n`)
-			case '\r':
-				s.WriteString(`\r`)
-			case '\t':
-				s.WriteString(`\t`)
-			case '"', '\'', '\\':
-				s.WriteByte('\\')
-				s.WriteByte(c)
-			default:
-				if c >= 0x20 && c <= 0x7e {
-					s.WriteByte(c)
-				} else {
-					s.WriteByte('\\')
-					s.WriteByte('0' + ((c >> 6) & 0x7))
-					s.WriteByte('0' + ((c >> 3) & 0x7))
-					s.WriteByte('0' + (c & 0x7))
-				}
-			}
-		}
-		return s.String()
+		return fielddefault.EscapeBytes(v.Bytes())
 	default:
 		return ""
 	}

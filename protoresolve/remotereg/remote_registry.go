@@ -17,6 +17,11 @@ import (
 
 const defaultBaseURL = "type.googleapis.com"
 
+const (
+	defaultURLScheme = "https://"
+	cachedURLKeySize = 256
+)
+
 // Registry is a registry of types that are registered by remote URL.
 // A Registry can be configured with a TypeFetcher, which can be used
 // to dynamically retrieve message definitions.
@@ -436,13 +441,40 @@ func (r *Registry) FindEnumByURLContext(ctx context.Context, url string) (protor
 }
 
 func (r *Registry) findTypeByURL(ctx context.Context, url string, isEnum bool) (protoreflect.Descriptor, error) {
-	url = ensureScheme(url)
+	if !strings.Contains(url, "://") {
+		if len(url) <= cachedURLKeySize-len(defaultURLScheme) {
+			if d := r.cachedTypeWithoutScheme(url); d != nil {
+				return d, nil
+			}
+
+			return r.findUncachedTypeByURL(ctx, defaultURLScheme+url, isEnum)
+		}
+
+		url = defaultURLScheme + url
+	}
+
 	r.mu.RLock()
 	d := r.typeCache[url]
 	r.mu.RUnlock()
 	if d != nil {
 		return d, nil
 	}
+
+	return r.findUncachedTypeByURL(ctx, url, isEnum)
+}
+
+func (r *Registry) cachedTypeWithoutScheme(url string) protoreflect.Descriptor {
+	var key [cachedURLKeySize]byte
+	n := copy(key[:], defaultURLScheme)
+	n += copy(key[n:], url)
+
+	r.mu.RLock()
+	d := r.typeCache[string(key[:n])]
+	r.mu.RUnlock()
+	return d
+}
+
+func (r *Registry) findUncachedTypeByURL(ctx context.Context, url string, isEnum bool) (protoreflect.Descriptor, error) {
 	if r.TypeFetcher != nil {
 		en, err := r.fetchTypeForURL(ctx, url, isEnum)
 		if err == nil || !errors.Is(err, protoregistry.NotFound) {
@@ -457,10 +489,18 @@ func (r *Registry) findTypeByURL(ctx context.Context, url string, isEnum bool) (
 }
 
 func (r *Registry) fetchTypeForURL(ctx context.Context, url string, isEnum bool) (protoreflect.Descriptor, error) {
-	cc := newConvertContext(r, r.TypeFetcher)
-	if err := cc.addType(ctx, url, isEnum); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	cc := acquireConvertContext(r, r.TypeFetcher)
+	err := cc.addType(ctx, url, isEnum)
+	defer cc.release()
+
+	if err != nil {
+		return nil, err
+	}
+
 	return r.resolveURLFromConvertContext(cc, url)
 }
 
@@ -494,54 +534,65 @@ func (r *Registry) findMessageTypesByURL(ctx context.Context, urls []string) (ma
 		return ret, nil
 	}
 
-	cc := newConvertContext(r, r.TypeFetcher)
+	cc := acquireConvertContext(r, r.TypeFetcher)
 	for _, u := range unresolved {
 		if err := cc.addType(ctx, u, false); err != nil {
+			cc.release()
 			return nil, err
 		}
 	}
+	defer cc.release()
 
-	recorded, err := r.recordConvertedTypes(cc)
+	var wrongURL string
+	var wrongType protoreflect.Descriptor
+	err = r.recordConvertedTypes(cc, func(u string, d protoreflect.Descriptor) {
+		if _, ok := ret[u]; !ok {
+			return
+		}
+
+		if md, ok := d.(protoreflect.MessageDescriptor); ok {
+			ret[u] = md
+			return
+		}
+
+		if wrongType == nil {
+			wrongURL = u
+			wrongType = d
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	for u := range ret {
-		d := recorded[u]
-		if d == nil {
-			continue
-		}
-		md, ok := d.(protoreflect.MessageDescriptor)
-		if !ok {
-			return nil, fmt.Errorf("type for URL %v is the wrong type: wanted message, got %s", u, protoresolve.KindOf(d))
-		}
-		ret[u] = md
+
+	if wrongType != nil {
+		return nil, fmt.Errorf("type for URL %v is the wrong type: wanted message, got %s", wrongURL, protoresolve.KindOf(wrongType))
 	}
+
 	return ret, nil
 }
 
 func (r *Registry) resolveURLFromConvertContext(cc *convertContext, url string) (protoreflect.Descriptor, error) {
-	recorded, err := r.recordConvertedTypes(cc)
+	var resolved protoreflect.Descriptor
+	err := r.recordConvertedTypes(cc, func(u string, d protoreflect.Descriptor) {
+		if u == url {
+			resolved = d
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	if d := recorded[url]; d != nil {
-		return d, nil
+
+	if resolved == nil {
+		return nil, protoregistry.NotFound
 	}
-	return nil, protoregistry.NotFound
+
+	return resolved, nil
 }
 
-// recordConvertedTypes builds descriptors for the types fetched by the given
-// context and records them in the registry, along with any types the context
-// found in the fallback resolver instead. It returns the descriptors for all
-// the types' URLs.
-//
-// A type whose URL is already in the registry, such as one registered explicitly
-// or fetched concurrently, is not replaced: the existing descriptor is returned
-// for its URL instead.
-func (r *Registry) recordConvertedTypes(cc *convertContext) (map[string]protoreflect.Descriptor, error) {
+func (r *Registry) recordConvertedTypes(cc *convertContext, record func(string, protoreflect.Descriptor)) error {
 	files, err := cc.toFileDescriptors()
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	protoOracle := protoresolve.NewProtoOracle(files)
@@ -558,10 +609,9 @@ func (r *Registry) recordConvertedTypes(cc *convertContext) (map[string]protoref
 		}
 	}
 
-	recorded := make(map[string]protoreflect.Descriptor, len(cc.typeLocations))
 	for typeURL := range cc.typeLocations {
 		if existing := r.typeCache[typeURL]; existing != nil {
-			recorded[typeURL] = existing
+			record(typeURL, existing)
 			continue
 		}
 
@@ -569,7 +619,7 @@ func (r *Registry) recordConvertedTypes(cc *convertContext) (map[string]protoref
 		if d == nil {
 			d, err = files.FindDescriptorByName(protoresolve.TypeNameFromURL(typeURL))
 			if err != nil {
-				return nil, fmt.Errorf("converted files do not include type for URL %s: %v", typeURL, err)
+				return fmt.Errorf("converted files do not include type for URL %s: %v", typeURL, err)
 			}
 		}
 
@@ -579,10 +629,10 @@ func (r *Registry) recordConvertedTypes(cc *convertContext) (map[string]protoref
 			r.descProtos[d] = dProto
 		}
 
-		recorded[typeURL] = d
+		record(typeURL, d)
 	}
 
-	return recorded, nil
+	return nil
 }
 
 func (r *Registry) AsTypeResolver() *RemoteTypeResolver {
@@ -600,7 +650,7 @@ func (r *Registry) AsDescriptorConverter() *DescriptorConverter {
 func ensureScheme(url string) string {
 	found := strings.Contains(url, "://")
 	if !found {
-		return "https://" + url
+		return defaultURLScheme + url
 	}
 	return url
 }
